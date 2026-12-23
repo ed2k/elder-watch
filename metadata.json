@@ -1,0 +1,6 @@
+{
+  "name": "LocalSight — On-Device Vision & Voice Observer",
+  "description": "A pure client-side browser observatory that watches through your camera, listens through your microphone, and responds locally with zero backend or cloud AI.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": []
+}
