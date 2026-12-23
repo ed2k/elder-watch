@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Footprints,
   HeartHandshake,
   RefreshCw,
   ShieldAlert,
@@ -36,6 +37,7 @@ interface CareSetupProps {
   onImportFallBundleFile: (file: File) => void;
   onLoadFallBundleUrl: () => void;
   onTestFallCheckIn: () => void;
+  onTestStandUpReminder: () => void;
   onTestComfortCheckIn: () => void;
   onReturnToMonitor: () => void;
 }
@@ -52,6 +54,7 @@ export const CareSetup: React.FC<CareSetupProps> = ({
   onImportFallBundleFile,
   onLoadFallBundleUrl,
   onTestFallCheckIn,
+  onTestStandUpReminder,
   onTestComfortCheckIn,
   onReturnToMonitor,
 }) => {
@@ -260,10 +263,110 @@ export const CareSetup: React.FC<CareSetupProps> = ({
             </div>
           </div>
 
-          <p className="text-xs text-slate-500">
-            Note: In Safety Watch mode, automatic casual chat check-ins stay paused while fall
-            detection remains 100% active.
-          </p>
+          <div className="pt-2 border-t border-[#1E2534] flex items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-medium text-slate-200">Online Question Lookup</div>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Looks up facts, weather, and definitions directly from the browser (Wikipedia,
+                Open-Meteo, Dictionary). Camera and audio never leave your device.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={config.webSearchEnabled}
+              onClick={() => onChange({ webSearchEnabled: !config.webSearchEnabled })}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                config.webSearchEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                  : 'bg-[#0B0E14] border-[#232C3D] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {config.webSearchEnabled ? 'Web: On' : 'Web: Off'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Stillness & Stand-Up Reminder */}
+      <div className="bg-[#111520] border border-[#1E2534] rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-100">
+              Stillness &amp; Stand-Up Reminder
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-400 leading-relaxed max-w-2xl">
+              Tracks how long the elder stays seated in one spot (ignoring small hand or head
+              movements) and gently reminds them to stand up and stretch. Resets automatically once
+              they stand up or walk away.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={config.standUpReminderEnabled}
+            onClick={() => onChange({ standUpReminderEnabled: !config.standUpReminderEnabled })}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              config.standUpReminderEnabled
+                ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                : 'bg-[#0B0E14] border-[#232C3D] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {config.standUpReminderEnabled ? 'Reminder: Active' : 'Reminder: Off'}
+          </button>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-end gap-4">
+          <div className="flex-1 min-w-0">
+            <span className="block text-xs font-medium text-slate-300 mb-1.5">
+              Remind to Stand Up After Sitting Still For
+            </span>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 bg-[#0B0E14] border border-[#232C3D] rounded-md">
+              {[
+                { mins: 1, label: '1m Demo' },
+                { mins: 15, label: '15 min' },
+                { mins: 20, label: '20 min' },
+                { mins: 30, label: '30 min' },
+                { mins: 45, label: '45 min' },
+                { mins: 60, label: '60 min' },
+              ].map((opt) => (
+                <button
+                  key={opt.mins}
+                  type="button"
+                  disabled={!config.standUpReminderEnabled}
+                  onClick={() => onChange({ standUpReminderMinutes: opt.mins })}
+                  className={`py-1.5 px-2 text-xs font-mono tabular-nums font-medium rounded transition-colors disabled:opacity-40 cursor-pointer ${
+                    config.standUpReminderMinutes === opt.mins
+                      ? 'bg-[#1E273B] text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="w-full sm:w-36 shrink-0 block">
+            <span className="block text-xs font-medium text-slate-300 mb-1.5">
+              Custom (minutes)
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={180}
+              disabled={!config.standUpReminderEnabled}
+              value={config.standUpReminderMinutes}
+              onChange={(e) => {
+                const v = parseInt(e.target.value, 10);
+                if (!Number.isNaN(v)) {
+                  onChange({ standUpReminderMinutes: Math.max(1, Math.min(180, v)) });
+                }
+              }}
+              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#0B0E14] border border-[#232C3D] rounded-md text-slate-100 disabled:opacity-40 focus:outline-none focus:border-cyan-500"
+            />
+          </label>
         </div>
       </div>
 
@@ -470,6 +573,14 @@ export const CareSetup: React.FC<CareSetupProps> = ({
           >
             <ShieldAlert className="w-3.5 h-3.5" />
             <span>Test Fall Check-In</span>
+          </button>
+          <button
+            type="button"
+            onClick={onTestStandUpReminder}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md border border-emerald-500/45 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Footprints className="w-3.5 h-3.5" />
+            <span>Test Stand-Up</span>
           </button>
           <button
             type="button"

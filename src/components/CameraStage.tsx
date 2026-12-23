@@ -39,6 +39,8 @@ interface CameraStageProps {
   showMotionGrid: boolean;
   mode: ObserverMode;
   fallSensitivity: FallSensitivity;
+  standUpReminderEnabled: boolean;
+  standUpReminderMinutes: number;
   alertStage: SafetyAlertStage;
   customModelActive: boolean;
   interimTranscript: string;
@@ -82,6 +84,8 @@ export const CameraStage: React.FC<CameraStageProps> = ({
   showMotionGrid,
   mode,
   fallSensitivity,
+  standUpReminderEnabled,
+  standUpReminderMinutes,
   alertStage,
   customModelActive,
   interimTranscript,
@@ -536,14 +540,34 @@ export const CameraStage: React.FC<CameraStageProps> = ({
 
       {/* 4-Column Elder Safety & Comfort Telemetry Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 bg-[#111520] border border-[#1E2534] rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-[#1E2534]">
-        {/* Metric 1: Posture & Movement */}
+        {/* Metric 1: Posture & Stillness Timer */}
         <div className="p-3.5 min-w-0">
-          <div className="text-xs text-slate-400">Posture</div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400">Posture & Still</span>
+            <span className="text-[11px] font-mono tabular-nums text-slate-400">
+              {cameraActive ? `${vision?.motionPercent ?? 0}% mot` : '--'}
+            </span>
+          </div>
           <div className="mt-1 text-base font-semibold text-slate-100 truncate">
             {cameraActive ? vision?.postureLabel ?? 'Initializing' : 'Standby'}
           </div>
-          <div className="mt-1 text-xs font-mono tabular-nums text-slate-400 truncate">
-            {cameraActive ? `Motion ${vision?.motionPercent ?? 0}% · ${vision?.activityLabel ?? ''}` : 'Camera off'}
+          <div
+            className={`mt-1 text-xs font-mono tabular-nums truncate ${
+              cameraActive &&
+              standUpReminderEnabled &&
+              vision &&
+              vision.sedentarySeconds >= standUpReminderMinutes * 60
+                ? 'text-emerald-300'
+                : 'text-slate-400'
+            }`}
+          >
+            {!cameraActive
+              ? 'Camera off'
+              : vision && vision.presence !== 'away'
+                ? standUpReminderEnabled
+                  ? `Still ${formatClock(vision.sedentarySeconds)} / ${standUpReminderMinutes}m`
+                  : `Still ${formatClock(vision.sedentarySeconds)} · Off`
+                : 'No one in view'}
           </div>
         </div>
 

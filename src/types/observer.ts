@@ -106,6 +106,7 @@ export interface VisionSnapshot {
   objects: DetectedObject[];
   lensCovered: boolean;
   stillSeconds: number;
+  sedentarySeconds: number;
   awaySeconds: number;
   quietAloneSeconds: number;
   fallRiskScore: number; // 0..100 live indicator
@@ -120,13 +121,15 @@ export interface VisualEvent {
     | 'lighting-shift'
     | 'presence-shift'
     | 'fall-detected'
-    | 'comfort-checkin-due';
+    | 'comfort-checkin-due'
+    | 'standup-reminder-due';
   gesture?: GestureKind;
   objectLabel?: string;
   objectScore?: number;
   lighting?: LightingCondition;
   awayDurationSec?: number;
   quietMinutes?: number;
+  stillMinutes?: number;
   fallReason?: string;
   fallConfidence?: number;
   detectorSource?: 'base' | 'fine-tuned';
@@ -164,10 +167,19 @@ export interface CaregiverConfig {
   caregiverPhone: string;
   careNotes: string;
   checkInMinutes: number;
+  standUpReminderEnabled: boolean;
+  standUpReminderMinutes: number;
+  webSearchEnabled: boolean;
   fallSensitivity: FallSensitivity;
   countdownDuration: number;
   customPersonModelUrl?: string;
   customFallModelUrl?: string;
+}
+
+export interface StandUpReminderState {
+  active: boolean;
+  stillMinutes: number;
+  triggeredAt: number;
 }
 
 export interface BreathingState {
@@ -185,8 +197,10 @@ export interface FeedEntry {
   role: FeedEntryRole;
   text: string;
   timestamp: number;
-  source?: 'voice' | 'text' | 'camera' | 'audio' | 'timer' | 'safety';
+  source?: 'voice' | 'text' | 'camera' | 'audio' | 'timer' | 'safety' | 'web';
   meta?: string;
+  sourceUrl?: string;
+  sourceLabel?: string;
 }
 
 export interface SnapshotItem {
@@ -227,7 +241,8 @@ export interface BrainAction {
     | 'escalate-help'
     | 'confirm-safe'
     | 'start-breathing'
-    | 'stop-breathing';
+    | 'stop-breathing'
+    | 'dismiss-standup';
   seconds?: number;
   timerLabel?: string;
   mode?: ObserverMode;
@@ -239,4 +254,6 @@ export interface BrainResponse {
   reply: string;
   speak: boolean;
   action?: BrainAction;
+  sourceUrl?: string;
+  sourceLabel?: string;
 }

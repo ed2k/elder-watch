@@ -8,6 +8,12 @@ import type {
   VisionSnapshot,
   VisualEvent,
 } from '../types/observer';
+import {
+  findBestMatchingSentence,
+  searchDictionaryOnline,
+  searchWeatherOnline,
+  searchWikipediaOnline,
+} from './webSearchEngine';
 
 type ConversationTopic =
   | 'none'
@@ -16,57 +22,84 @@ type ConversationTopic =
   | 'day'
   | 'memory'
   | 'riddle'
-  | 'breathing-offer'
-  | 'wellness';
+  | 'wellness'
+  | 'web-topic';
+
+type AssistantOffer = 'none' | 'breathing' | 'story' | 'riddle' | 'more-info' | 'caregiver-alert';
+
+interface ChatTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: number;
+}
 
 interface SessionMemory {
   userName: string | null;
   startedAt: number;
-  waveCount: number;
   lastReplyAt: number;
-  lastProactiveAt: number;
   variantCounter: number;
   topic: ConversationTopic;
+  offer: AssistantOffer;
   activeRiddleIndex: number;
+  history: ChatTurn[];
+  activeSubject: string | null;
+  activeParagraphs: string[];
+  nextParagraphIndex: number;
+  activeSourceUrl?: string;
+  activeSourceName?: string;
+  activeCity: string | null;
+  userNotes: string[];
 }
 
-const PROACTIVE_COOLDOWN_MS: Record<ProactivityLevel, number> = {
-  low: 28000,
-  medium: 14000,
-  high: 7000,
-};
+export interface MessageContext {
+  vision: VisionSnapshot | null;
+  cameraActive: boolean;
+  mode: ObserverMode;
+  voiceEnabled: boolean;
+  webSearchEnabled: boolean;
+  alertStage: SafetyAlertStage;
+  caregiver: CaregiverConfig;
+  timerActive: boolean;
+  timerRemaining: number;
+}
 
 const WARM_STORIES = [
-  'Here is a quiet little thought: in old coastal towns, lighthouse keepers kept a kettle on the stove all evening, not just for themselves, but so anyone walking past in the mist knew a warm light was awake. Sometimes just knowing someone is nearby makes an evening feel lighter. What brings you the most comfort on a quiet evening?',
-  'There is an old saying that a garden does not hurry — the roots rest through winter, the leaves stretch in spring, and every season has its own kind of usefulness. Did you ever enjoy gardening, cooking, or spending time outdoors?',
-  'Think about the smell of warm bread or fresh tea on a rainy afternoon. Little everyday comforts are often the ones we remember most fondly years later. What is a favorite comforting drink or meal you always enjoy?',
+  'In old coastal towns, lighthouse keepers kept a kettle on the stove all evening so anyone walking past in the mist knew a warm light was awake. What brings you the most comfort on a quiet evening?',
+  'A garden never hurries — the roots rest through winter, the leaves stretch in spring, and every season has its own quiet purpose. Did you ever enjoy gardening or spending time outdoors?',
+  'The smell of warm bread or fresh tea on a rainy afternoon is one of those small comforts we remember for decades. What is a favorite comforting drink or meal you enjoy?',
 ];
 
 const GENTLE_RIDDLES: Array<{ question: string; answer: string }> = [
   {
     question: 'What has hands and a face, yet never holds anything or smiles?',
-    answer: 'A clock! Would you like another gentle riddle, or would you prefer to chat?',
+    answer: 'A clock! Want another riddle?',
   },
   {
     question: 'What gets wetter and wetter the more it dries?',
-    answer: 'A towel! That is always a classic one. Want to hear another?',
+    answer: 'A towel! Want another riddle?',
   },
   {
-    question: 'What has keys that open no locks, space without a room, and lets you enter without going inside?',
-    answer: 'A piano or keyboard! Do you enjoy listening to piano or favorite old songs?',
+    question: 'What has keys that open no locks, and space without a room?',
+    answer: 'A piano or keyboard! Want another riddle?',
   },
 ];
 
 const COMFORT_CHECKINS = [
-  'It has been very peaceful for a little while. How are you feeling right now? I am here if you would like some comfortable chat, a warm story, or a calm breathing break.',
-  'Just checking in gently — are you comfortable and doing alright? If you feel like talking about your day or sharing a favorite memory, I would love to listen.',
-  'You have been resting quietly. Have you had a sip of water recently? We can also have a relaxed chat whenever you feel like it.',
+  'How are you feeling right now? I am here if you would like to chat or look something up.',
+  'Checking in gently — are you comfortable and doing alright?',
+  'Have you had a sip of water recently? Let me know if you want to talk or ask a question.',
 ];
 
 const MEMORY_PROMPTS = [
-  'I would love to hear about a favorite place you used to visit — a park, a town, or a cozy kitchen. What did it look like?',
-  'Music stays with us for a lifetime. Is there a song or singer from years ago that always lifts your mood?',
-  'What is a simple small thing from your week that made you smile, even just a little?',
+  'What is a favorite place you used to love visiting?',
+  'Is there a song or singer from years ago that always lifts your mood?',
+  'What is one small thing from this week that made you smile?',
+];
+
+const STANDUP_REMINDERS = [
+  'Whenever you feel steady, taking a gentle moment to stand up, stretch your legs, or take a few slow steps is great for circulation.',
+  'If you feel steady, this is a good time to slowly stand up, stretch your shoulders, and take a sip of water.',
+  'When you are ready, use your armrests to stand up slowly and stretch for a moment.',
 ];
 
 function pickVariant<T>(items: T[], seed: number): T {
@@ -93,6 +126,20 @@ function articleFor(word: string): string {
   return /^[aeiou]/i.test(word) ? `an ${word}` : `a ${word}`;
 }
 
+function summarizeParagraph(text: string, maxChars = 320): string {
+  const sentences = text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/(?<=[.!?])\s+/)
+    .filter((s) => s.length > 8);
+  let out = '';
+  for (const s of sentences.slice(0, 2)) {
+    if (out && out.length + s.length + 1 > maxChars) break;
+    out = out ? `${out} ${s}` : s;
+  }
+  return out || text.slice(0, maxChars);
+}
+
 function parseTimerRequest(text: string): { seconds: number; label: string } | null {
   const lower = text.toLowerCase();
   if (!/\b(timer|countdown|remind|reminder|medicine|medication|tea)\b/.test(lower)) return null;
@@ -116,16 +163,113 @@ function parseTimerRequest(text: string): { seconds: number; label: string } | n
   return { seconds: total, label };
 }
 
+function tryLocalMathOrConversion(text: string): string | null {
+  const lower = text.toLowerCase().trim();
+
+  // Temperature conversion
+  const fToC = lower.match(/(-?\d+(?:\.\d+)?)\s*(?:degrees?\s*)?(?:f|fahrenheit)\b.*?\b(?:c|celsius)\b/);
+  if (fToC) {
+    const f = parseFloat(fToC[1]);
+    const c = ((f - 32) * 5) / 9;
+    return `${f}°F is about ${c.toFixed(1)}°C.`;
+  }
+  const cToF = lower.match(/(-?\d+(?:\.\d+)?)\s*(?:degrees?\s*)?(?:c|celsius)\b.*?\b(?:f|fahrenheit)\b/);
+  if (cToF) {
+    const c = parseFloat(cToF[1]);
+    const f = (c * 9) / 5 + 32;
+    return `${c}°C is about ${f.toFixed(1)}°F.`;
+  }
+
+  // Simple two-number arithmetic ("what is 18 times 4", "125 + 48")
+  const mathMatch = lower.match(
+    /(?:what(?:'s| is)\s+)?(-?\d+(?:\.\d+)?)\s*(plus|\+|minus|-|times|multiplied by|x|\*|divided by|over|\/)\s*(-?\d+(?:\.\d+)?)\b/
+  );
+  if (mathMatch) {
+    const a = parseFloat(mathMatch[1]);
+    const op = mathMatch[2];
+    const b = parseFloat(mathMatch[3]);
+    let res: number | null = null;
+    if (op === '+' || op === 'plus') res = a + b;
+    else if (op === '-' || op === 'minus') res = a - b;
+    else if (op === '*' || op === 'x' || op === 'times' || op === 'multiplied by') res = a * b;
+    else if (op === '/' || op === 'divided by' || op === 'over') {
+      if (b === 0) return 'You cannot divide by zero.';
+      res = a / b;
+    }
+    if (res !== null && Number.isFinite(res)) {
+      const formatted = Number.isInteger(res) ? String(res) : res.toFixed(2).replace(/\.?0+$/, '');
+      return `That equals ${formatted}.`;
+    }
+  }
+
+  return null;
+}
+
+function extractWeatherCity(text: string): { city: string | null; isWeather: boolean; tomorrow: boolean } {
+  const lower = text.toLowerCase();
+  const isWeather = /\b(weather|temperature|forecast|rain|raining|snow|snowing|sunny|degrees outside|hot outside|cold outside|umbrella)\b/.test(
+    lower
+  );
+  const tomorrow = /\btomorrow\b/.test(lower);
+  if (!isWeather && !tomorrow) {
+    return { city: null, isWeather: false, tomorrow: false };
+  }
+
+  const inMatch = text.match(
+    /\b(?:in|for|at)\s+([A-Za-z][A-Za-z\s'-]{1,36}?)(?:\s+(?:today|tomorrow|now|right now|tonight|this week))?[?.!,]*$/i
+  );
+  if (inMatch) {
+    return { city: inMatch[1].trim(), isWeather: true, tomorrow };
+  }
+
+  // e.g. "Seattle weather"
+  const beforeMatch = text.match(/^([A-Za-z][A-Za-z\s'-]{1,28}?)\s+(?:weather|forecast|temperature)\b/i);
+  if (beforeMatch && !/^(what|how|the|is|today|tomorrow|current)$/i.test(beforeMatch[1].trim())) {
+    return { city: beforeMatch[1].trim(), isWeather: true, tomorrow };
+  }
+
+  return { city: null, isWeather, tomorrow };
+}
+
+function extractDefinitionWord(text: string): string | null {
+  const m1 = text.match(/\b(?:define|definition of|meaning of)\s+(?:the word\s+)?["']?([A-Za-z-]{2,28})["']?/i);
+  if (m1) return m1[1];
+  const m2 = text.match(/\bwhat does\s+["']?([A-Za-z-]{2,28})["']?\s+mean\b/i);
+  if (m2) return m2[1];
+  return null;
+}
+
+function looksLikeSearchableQuestion(text: string): boolean {
+  const trimmed = text.trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed.length < 3) return false;
+  if (trimmed.endsWith('?')) return true;
+  if (
+    /^(?:who|what|where|when|why|how|tell me about|search|look up|find|explain|is|are|was|were|can|do|does|did)\b/.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  return wordCount >= 2;
+}
+
 export class LocalObserverBrain {
   private memory: SessionMemory = {
     userName: null,
     startedAt: Date.now(),
-    waveCount: 0,
     lastReplyAt: 0,
-    lastProactiveAt: 0,
     variantCounter: 0,
     topic: 'none',
+    offer: 'none',
     activeRiddleIndex: 0,
+    history: [],
+    activeSubject: null,
+    activeParagraphs: [],
+    nextParagraphIndex: 0,
+    activeCity: null,
+    userNotes: [],
   };
 
   public setElderName(name: string): void {
@@ -133,12 +277,19 @@ export class LocalObserverBrain {
     this.memory.userName = trimmed || null;
   }
 
+  private recordTurn(role: 'user' | 'assistant', text: string): void {
+    this.memory.history.push({ role, text, timestamp: Date.now() });
+    if (this.memory.history.length > 20) {
+      this.memory.history.shift();
+    }
+  }
+
   public describeScene(vision: VisionSnapshot | null, cameraActive: boolean): string {
     if (!cameraActive || !vision) {
-      return 'The camera is off right now. Turn on the camera so I can watch over the room and check safety.';
+      return 'The camera is off right now. Turn on the camera so I can check the room.';
     }
     if (vision.lensCovered) {
-      return 'The camera view is completely dark or covered right now.';
+      return 'The camera view looks completely dark or covered.';
     }
 
     const parts: string[] = [];
@@ -149,7 +300,7 @@ export class LocalObserverBrain {
     if (vision.presence === 'away') {
       parts.push('I do not see anyone in the room right now');
     } else {
-      parts.push(`I can see you clearly — posture looks ${vision.postureLabel.toLowerCase()}`);
+      parts.push(`I can see you — posture looks ${vision.postureLabel.toLowerCase()}`);
     }
 
     if (nonPerson.length > 0) {
@@ -158,8 +309,8 @@ export class LocalObserverBrain {
 
     const lightSafety =
       vision.lighting === 'Dark' || vision.lighting === 'Dim'
-        ? `The room is ${vision.lighting.toLowerCase()} (${vision.brightness}%), so turning on a lamp is safer before walking.`
-        : `Room lighting is ${vision.lighting.toLowerCase()} (${vision.brightness}%) and clear for safe movement.`;
+        ? `Lighting is ${vision.lighting.toLowerCase()} (${vision.brightness}%).`
+        : `Lighting is ${vision.lighting.toLowerCase()} (${vision.brightness}%).`;
 
     return `${parts.join(', ')}. ${lightSafety}`;
   }
@@ -173,46 +324,58 @@ export class LocalObserverBrain {
     return `${prefix}${line[0].toLowerCase()}${line.slice(1)}`;
   }
 
-  public handleUserMessage(
+  public createStandUpReminder(stillMinutes: number, elderName?: string): string {
+    this.memory.variantCounter++;
+    const name = elderName?.trim() || this.memory.userName;
+    const dear = name ? `, ${name}` : '';
+    const mins = Math.max(1, Math.round(stillMinutes));
+    const tip = pickVariant(STANDUP_REMINDERS, this.memory.variantCounter);
+    return `You have been sitting still for ${mins} minute${mins === 1 ? '' : 's'}${dear}. ${tip}`;
+  }
+
+  /**
+   * Primary async conversation handler: handles immediate local safety/care commands,
+   * follows multi-turn context & pronouns, and searches online directly from the browser
+   * (Wikipedia, Open-Meteo weather, Free Dictionary) when webSearchEnabled is true.
+   */
+  public async handleUserMessageAsync(
     rawText: string,
-    ctx: {
-      vision: VisionSnapshot | null;
-      cameraActive: boolean;
-      mode: ObserverMode;
-      voiceEnabled: boolean;
-      alertStage: SafetyAlertStage;
-      caregiver: CaregiverConfig;
-      timerActive: boolean;
-      timerRemaining: number;
-    }
-  ): BrainResponse {
+    ctx: MessageContext
+  ): Promise<BrainResponse> {
     const text = rawText.trim();
     const lower = text.toLowerCase();
     this.memory.lastReplyAt = Date.now();
     this.memory.variantCounter++;
+    this.recordTurn('user', text);
+
+    const finalize = (res: BrainResponse): BrainResponse => {
+      this.recordTurn('assistant', res.reply);
+      return res;
+    };
 
     const elderName = ctx.caregiver.elderName.trim() || this.memory.userName;
     const dearName = elderName ? `, ${elderName}` : '';
     const cgName = ctx.caregiver.caregiverName.trim() || 'your caregiver';
 
     // ------------------------------------------------------------------------
-    // 1. PRIORITY: ACTIVE SAFETY CHECK-IN / EMERGENCY DISTRESS HANDLING
+    // 1. PRIORITY SAFETY & ALERT CONTROLS (ALWAYS INSTANT & LOCAL)
     // ------------------------------------------------------------------------
     const isDistressCall =
-      /\b(help me|need help|i fell|i've fallen|i slipped|can't get up|cannot get up|hurt myself|i am hurt|i'm hurt|emergency|call 911|call ambulance|call doctor|call my|chest pain|can't breathe)\b/.test(
+      /\b(help me|need help|i fell|i've fallen|i slipped|can't get up|cannot get up|hurt myself|i am hurt|i'm hurt|emergency|call 911|call ambulance|call doctor|chest pain|can't breathe)\b/.test(
         lower
       ) || /^help!?$/.test(lower);
 
     if (isDistressCall) {
       this.memory.topic = 'none';
-      return {
-        reply: `I hear you${dearName}. Stay still and take slow breaths — I am activating the safety alert right now so ${cgName} can be reached.`,
+      this.memory.offer = 'none';
+      return finalize({
+        reply: `I hear you${dearName}. Stay still and breathe slowly — activating the safety alert for ${cgName} now.`,
         speak: true,
         action: {
           type: 'escalate-help',
           reason: `Spoken request for help: "${text}"`,
         },
-      };
+      });
     }
 
     if (ctx.alertStage === 'checking' || ctx.alertStage === 'alert') {
@@ -222,23 +385,155 @@ export class LocalObserverBrain {
         );
       if (isOkayReply) {
         this.memory.topic = 'wellness';
-        return {
-          reply: `I am so glad you are okay${dearName}. I have canceled the alert. Take your time — would you like to rest or chat for a moment?`,
+        this.memory.offer = 'none';
+        return finalize({
+          reply: `Glad you are okay${dearName}. Alert canceled.`,
           speak: true,
           action: { type: 'confirm-safe' },
-        };
+        });
       }
     }
 
+    if (/\b(i stood up|i am standing|i'm standing|just stretched|i stretched|standing up|done stretching)\b/.test(lower)) {
+      return finalize({
+        reply: `Great job moving around${dearName}. Sitting timer reset.`,
+        speak: ctx.voiceEnabled,
+        action: { type: 'dismiss-standup' },
+      });
+    }
+
+    if (/\b(how long.*sitting|how long.*still|sitting timer|still timer)\b/.test(lower)) {
+      if (!ctx.cameraActive || !ctx.vision) {
+        return finalize({
+          reply: 'Turn on the camera so I can track how long you have been sitting still.',
+          speak: ctx.voiceEnabled,
+        });
+      }
+      return finalize({
+        reply: `You have been sitting in one spot for ${formatDuration(ctx.vision.sedentarySeconds)}${dearName}. Stand-up reminder is set to ${ctx.caregiver.standUpReminderMinutes} minutes.`,
+        speak: ctx.voiceEnabled,
+      });
+    }
+
     // ------------------------------------------------------------------------
-    // 2. GUIDED BREATHING / ANXIETY / RELAXATION
+    // 2. FOLLOW-UP TO PREVIOUS OFFER OR ACTIVE TOPIC ("yes", "no", "tell me more")
+    // ------------------------------------------------------------------------
+    const isAffirmative = /^(yes|yeah|yep|sure|please|okay|ok|go ahead|sounds good|yes please)[!.]*$/.test(
+      lower
+    );
+    const isNegative = /^(no|nope|nah|no thanks|not now|never mind|skip|stop)[!.]*$/.test(lower);
+    const isContinueRequest =
+      /\b(tell me more|more about|keep going|go on|continue|what else|anything else|read more|next part)\b/.test(
+        lower
+      );
+
+    if (isAffirmative && this.memory.offer !== 'none') {
+      const offer = this.memory.offer;
+      this.memory.offer = 'none';
+      if (offer === 'breathing') {
+        return finalize({
+          reply: `Let us take three slow breaths together${dearName}.`,
+          speak: ctx.voiceEnabled,
+          action: { type: 'start-breathing' },
+        });
+      }
+      if (offer === 'story') {
+        this.memory.topic = 'memory';
+        return finalize({
+          reply: pickVariant(WARM_STORIES, this.memory.variantCounter),
+          speak: ctx.voiceEnabled,
+        });
+      }
+      if (offer === 'riddle') {
+        const idx = this.memory.variantCounter % GENTLE_RIDDLES.length;
+        this.memory.activeRiddleIndex = idx;
+        this.memory.topic = 'riddle';
+        return finalize({
+          reply: `${GENTLE_RIDDLES[idx].question} Say "answer" whenever you are ready.`,
+          speak: ctx.voiceEnabled,
+        });
+      }
+      if (offer === 'caregiver-alert') {
+        return finalize({
+          reply: `Activating the alert for ${cgName} now. Please stay seated.`,
+          speak: true,
+          action: { type: 'escalate-help', reason: 'Confirmed caregiver alert after feeling dizzy' },
+        });
+      }
+      if (offer === 'more-info' && this.memory.activeParagraphs.length > this.memory.nextParagraphIndex) {
+        const nextPara = this.memory.activeParagraphs[this.memory.nextParagraphIndex++];
+        const hasMore = this.memory.nextParagraphIndex < this.memory.activeParagraphs.length;
+        this.memory.offer = hasMore ? 'more-info' : 'none';
+        return finalize({
+          reply: summarizeParagraph(nextPara, 340),
+          speak: ctx.voiceEnabled,
+          sourceUrl: this.memory.activeSourceUrl,
+          sourceLabel: this.memory.activeSourceName,
+        });
+      }
+    }
+
+    if (isNegative && this.memory.offer !== 'none') {
+      this.memory.offer = 'none';
+      return finalize({
+        reply: 'No problem. Just ask whenever you need anything.',
+        speak: ctx.voiceEnabled,
+      });
+    }
+
+    if (isContinueRequest && this.memory.activeSubject) {
+      if (this.memory.activeParagraphs.length > this.memory.nextParagraphIndex) {
+        const nextPara = this.memory.activeParagraphs[this.memory.nextParagraphIndex++];
+        const hasMore = this.memory.nextParagraphIndex < this.memory.activeParagraphs.length;
+        this.memory.offer = hasMore ? 'more-info' : 'none';
+        return finalize({
+          reply: summarizeParagraph(nextPara, 340),
+          speak: ctx.voiceEnabled,
+          sourceUrl: this.memory.activeSourceUrl,
+          sourceLabel: this.memory.activeSourceName,
+        });
+      }
+      return finalize({
+        reply: `That is all I have loaded on ${this.memory.activeSubject}. Ask a specific question about it or try another topic.`,
+        speak: ctx.voiceEnabled,
+        sourceUrl: this.memory.activeSourceUrl,
+        sourceLabel: this.memory.activeSourceName,
+      });
+    }
+
+    if (/\b(what were we talking about|what did we talk about|recap|remind me what)\b/.test(lower)) {
+      if (this.memory.activeSubject) {
+        return finalize({
+          reply: `We were just talking about ${this.memory.activeSubject}. Would you like to hear more about it?`,
+          speak: ctx.voiceEnabled,
+        });
+      }
+      const prevUserTurns = this.memory.history
+        .filter((h) => h.role === 'user')
+        .slice(-4, -1)
+        .map((h) => `"${h.text}"`);
+      if (prevUserTurns.length > 0) {
+        return finalize({
+          reply: `Earlier you mentioned ${formatList(prevUserTurns)}.`,
+          speak: ctx.voiceEnabled,
+        });
+      }
+      return finalize({
+        reply: 'We just started chatting. Ask me anything you are curious about.',
+        speak: ctx.voiceEnabled,
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. LOCAL CARE, ROOM, TIMERS, BREATHING, MATH, TIME & DATE
     // ------------------------------------------------------------------------
     if (/\b(stop breathing|end breathing|enough breathing)\b/.test(lower)) {
-      return {
-        reply: `Of course${dearName}. Whenever you want to pause and breathe again, just ask.`,
+      this.memory.offer = 'none';
+      return finalize({
+        reply: 'Stopped the breathing exercise.',
         speak: ctx.voiceEnabled,
         action: { type: 'stop-breathing' },
-      };
+      });
     }
 
     if (
@@ -247,74 +542,57 @@ export class LocalObserverBrain {
       )
     ) {
       if (/\b(breathing|breathe|relax|calm)\b/.test(lower)) {
-        this.memory.topic = 'none';
-        return {
-          reply: `Let us take three slow, gentle breaths together${dearName}. Sit comfortably and follow along with me.`,
+        this.memory.offer = 'none';
+        return finalize({
+          reply: `Let us take three slow, gentle breaths together${dearName}.`,
           speak: ctx.voiceEnabled,
           action: { type: 'start-breathing' },
-        };
+        });
       }
-      this.memory.topic = 'breathing-offer';
-      return {
-        reply: `It is completely okay to feel that way${dearName}. You are safe right here, and I am right beside you. Would you like me to guide you through a slow, calming breathing exercise, or would you rather talk about what is on your mind?`,
+      this.memory.offer = 'breathing';
+      return finalize({
+        reply: `You are safe right here${dearName}. Would you like to do a short calming breathing exercise together?`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    // ------------------------------------------------------------------------
-    // 3. LONELINESS, SADNESS & COMFORTABLE CHAT
-    // ------------------------------------------------------------------------
-    if (
-      /\b(lonely|alone|miss my|missing|bored|nobody|no one|sad|down today|quiet today|keep me company|comfortable chat|talk to me|chat with me)\b/.test(
-        lower
-      )
-    ) {
-      this.memory.topic = 'lonely';
-      const prompt = pickVariant(MEMORY_PROMPTS, this.memory.variantCounter);
-      return {
-        reply: `I am right here with you${dearName}, and I am always glad to keep you company. ${prompt}`,
-        speak: ctx.voiceEnabled,
-      };
-    }
-
-    // ------------------------------------------------------------------------
-    // 4. PHYSICAL DISCOMFORT / DIZZINESS / FATIGUE (GENTLE CARE CHECK)
-    // ------------------------------------------------------------------------
-    if (/\b(dizzy|lightheaded|faint|weak|spinning)\b/.test(lower)) {
+    if (/\b(dizzy|lightheaded|faint|spinning)\b/.test(lower)) {
       this.memory.topic = 'wellness';
-      return {
-        reply: `Please sit down slowly and stay steady${dearName}, do not stand up quickly while feeling dizzy. Take a slow breath and sip some water if it is within reach. Should I alert ${cgName} for you, or keep watching quietly while you rest?`,
+      this.memory.offer = 'caregiver-alert';
+      return finalize({
+        reply: `Please stay seated and do not stand up quickly${dearName}. Sip some water if it is nearby. Should I alert ${cgName} for you?`,
         speak: true,
-      };
+      });
     }
 
-    if (/\b(tired|sleepy|exhausted|headache|ache|sore|cold|chilly|thirsty)\b/.test(lower)) {
-      this.memory.topic = 'wellness';
-      return {
-        reply: `Take it gentle on yourself${dearName}. A warm drink, a cozy blanket, or resting your eyes for a few minutes can really help. I will stay right here watching out for your safety while you rest.`,
+    if (/\b(lonely|alone|miss my|missing|bored|sad|down today|keep me company|comfortable chat)\b/.test(lower)) {
+      this.memory.topic = 'lonely';
+      this.memory.offer = 'story';
+      const prompt = pickVariant(MEMORY_PROMPTS, this.memory.variantCounter);
+      return finalize({
+        reply: `I am right here with you${dearName}. ${prompt} Or say "yes" if you would like a short warm story.`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    // ------------------------------------------------------------------------
-    // 5. STORIES, RIDDLES & CONVERSATIONAL CONTINUATION
-    // ------------------------------------------------------------------------
-    if (/\b(story|something warm|something nice|cheer me up|comforting thought)\b/.test(lower)) {
+    if (/\b(story|something warm|cheer me up)\b/.test(lower)) {
       this.memory.topic = 'memory';
-      return {
+      this.memory.offer = 'none';
+      return finalize({
         reply: pickVariant(WARM_STORIES, this.memory.variantCounter),
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    if (/\b(riddle|brain teaser|quiz|play a game|puzzle)\b/.test(lower)) {
+    if (/\b(riddle|brain teaser|puzzle)\b/.test(lower)) {
       const idx = this.memory.variantCounter % GENTLE_RIDDLES.length;
       this.memory.activeRiddleIndex = idx;
       this.memory.topic = 'riddle';
-      return {
-        reply: `Here is a gentle riddle: ${GENTLE_RIDDLES[idx].question} Take a guess, or say "answer" whenever you are ready.`,
+      this.memory.offer = 'none';
+      return finalize({
+        reply: `${GENTLE_RIDDLES[idx].question} Take a guess, or say "answer".`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
     if (
@@ -323,105 +601,80 @@ export class LocalObserverBrain {
     ) {
       const riddle = GENTLE_RIDDLES[this.memory.activeRiddleIndex];
       this.memory.topic = 'none';
+      this.memory.offer = 'riddle';
       const guessedRight =
         (this.memory.activeRiddleIndex === 0 && lower.includes('clock')) ||
         (this.memory.activeRiddleIndex === 1 && lower.includes('towel')) ||
         (this.memory.activeRiddleIndex === 2 &&
           (lower.includes('piano') || lower.includes('keyboard')));
-      return {
-        reply: guessedRight
-          ? `You got it right! ${riddle.answer}`
-          : `The answer is: ${riddle.answer}`,
+      return finalize({
+        reply: guessedRight ? `Right! ${riddle.answer}` : `It is ${riddle.answer}`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    if (this.memory.topic === 'breathing-offer' && /\b(yes|sure|please|okay|ok|breathe)\b/.test(lower)) {
-      this.memory.topic = 'none';
-      return {
-        reply: `Wonderful. Let us take three slow, comforting breaths together${dearName}.`,
-        speak: ctx.voiceEnabled,
-        action: { type: 'start-breathing' },
-      };
-    }
-
-    if (/\b(about my day|my day|good day|had a good|had a nice)\b/.test(lower)) {
-      this.memory.topic = 'day';
-      return {
-        reply: `I would love to hear about your day${dearName}. What was the nicest moment, or what have you been enjoying today?`,
-        speak: ctx.voiceEnabled,
-      };
-    }
-
-    // ------------------------------------------------------------------------
-    // 6. NAME INTRODUCTION
-    // ------------------------------------------------------------------------
     const nameMatch = text.match(/(?:my name is|call me)\s+([A-Za-z]{2,18})\b/i);
     if (nameMatch) {
       const captured = nameMatch[1][0].toUpperCase() + nameMatch[1].slice(1).toLowerCase();
       this.memory.userName = captured;
-      return {
-        reply: `It is lovely to know your name, ${captured}. I will look out for your safety and keep you company right here locally.`,
+      return finalize({
+        reply: `Nice to meet you, ${captured}. I will remember your name.`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    // ------------------------------------------------------------------------
-    // 7. ROOM SAFETY, VISION & REMINDERS
-    // ------------------------------------------------------------------------
     if (
       /\b(room safe|is it safe|check the room|check safety|what do you see|can you see me|how is the light|lighting)\b/.test(
         lower
       )
     ) {
-      return {
+      return finalize({
         reply: this.describeScene(ctx.vision, ctx.cameraActive),
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
     if (/\b(take a photo|take a picture|snap a photo|capture)\b/.test(lower)) {
       if (!ctx.cameraActive) {
-        return {
-          reply: 'Turn on the camera first so I can save a local snapshot.',
+        return finalize({
+          reply: 'Turn on the camera first to save a snapshot.',
           speak: ctx.voiceEnabled,
-        };
+        });
       }
-      return {
-        reply: 'Saved a snapshot to your local Captures tab.',
+      return finalize({
+        reply: 'Saved a snapshot to Captures.',
         speak: ctx.voiceEnabled,
         action: { type: 'capture-snapshot' },
-      };
+      });
     }
 
     if (/\b(stop timer|cancel timer|cancel reminder)\b/.test(lower)) {
-      return {
-        reply: ctx.timerActive ? 'I have stopped the reminder timer.' : 'There is no reminder running right now.',
+      return finalize({
+        reply: ctx.timerActive ? 'Timer stopped.' : 'No timer is running right now.',
         speak: ctx.voiceEnabled,
         action: { type: 'stop-timer' },
-      };
+      });
     }
 
     const timerReq = parseTimerRequest(text);
     if (timerReq) {
-      return {
-        reply: `I set your ${timerReq.label.toLowerCase()} for ${formatDuration(timerReq.seconds)}. I will gently remind you when it is time.`,
+      return finalize({
+        reply: `Set your ${timerReq.label.toLowerCase()} for ${formatDuration(timerReq.seconds)}.`,
         speak: ctx.voiceEnabled,
         action: {
           type: 'start-timer',
           seconds: timerReq.seconds,
           timerLabel: timerReq.label,
         },
-      };
+      });
     }
 
-    // Time & Date (very helpful for seniors!)
     if (/\b(what time|current time|tell me the time)\b/.test(lower)) {
       const nowStr = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-      return {
-        reply: `It is ${nowStr} right now${dearName}.`,
+      return finalize({
+        reply: `It is ${nowStr}.`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
     if (/\b(what day|what date|today's date|what is today)\b/.test(lower)) {
@@ -431,77 +684,193 @@ export class LocalObserverBrain {
         day: 'numeric',
         year: 'numeric',
       });
-      return {
+      return finalize({
         reply: `Today is ${dateStr}.`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    // Mode switching
-    if (/\b(safety mode|safety watch|quiet watch)\b/.test(lower)) {
-      return {
-        reply: 'Switched to Safety Watch mode. I will stay quiet and keep watching carefully for falls or calls for help.',
-        speak: ctx.voiceEnabled,
-        action: { type: 'set-mode', mode: 'safety' },
-      };
-    }
-    if (/\b(comfort mode|comfort chat|companion mode|care mode)\b/.test(lower)) {
-      return {
-        reply: 'I am in Care and Chat mode — watching out for safety and always ready for a comfortable conversation.',
-        speak: ctx.voiceEnabled,
-        action: { type: 'set-mode', mode: 'care' },
-      };
+    const mathReply = tryLocalMathOrConversion(text);
+    if (mathReply) {
+      return finalize({ reply: mathReply, speak: ctx.voiceEnabled });
     }
 
-    // Greetings & polite warmth
-    if (/^(hi|hello|hey|good morning|good afternoon|good evening)\b/.test(lower)) {
+    if (/^(hi|hello|hey|good morning|good afternoon|good evening)[!.,\s]*$/i.test(lower)) {
       const hour = new Date().getHours();
       const partOfDay = hour < 12 ? 'morning' : hour < 17 ? 'afternoon' : 'evening';
-      this.memory.topic = 'day';
-      return {
-        reply: `Good ${partOfDay}${dearName}! It is so nice to hear your voice. How are you feeling today?`,
+      return finalize({
+        reply: `Good ${partOfDay}${dearName}. What is on your mind?`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    if (/\b(thank you|thanks|appreciate|kind of you)\b/.test(lower)) {
-      return {
-        reply: `You are most welcome${dearName}. I am always right here whenever you want company or a quiet hand watching over the room.`,
+    if (/^(thank you|thanks|thanks a lot|appreciate it)[!.,\s]*$/i.test(lower)) {
+      return finalize({
+        reply: `You are welcome${dearName}.`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    if (/\b(who are you|how do you work|privacy|local)\b/.test(lower)) {
-      return {
-        reply:
-          'I am your local care companion running completely inside this browser tab. Your camera and voice never leave this device — I watch for falls and low lighting, and stay ready for a comfortable chat anytime.',
+    // ------------------------------------------------------------------------
+    // 4. CONTEXTUAL FOLLOW-UP ON ACTIVE SUBJECT (PRONOUNS / SPECIFIC QUESTIONS)
+    // ------------------------------------------------------------------------
+    const refersToActiveSubject =
+      Boolean(this.memory.activeSubject) &&
+      /\b(he|she|it|they|him|her|them|his|hers|its|their|that|there|this place|this person)\b/i.test(
+        lower
+      );
+
+    // Weather follow-up ("what about tomorrow?" after asking weather for a city)
+    const weatherCheck = extractWeatherCity(text);
+    if (weatherCheck.isWeather || (weatherCheck.tomorrow && this.memory.activeCity)) {
+      if (!ctx.webSearchEnabled) {
+        return finalize({
+          reply: 'Online search is turned off. Enable Web Search in Care Setup or the chat drawer to check live weather.',
+          speak: ctx.voiceEnabled,
+        });
+      }
+      const targetCity = weatherCheck.city || this.memory.activeCity;
+      if (!targetCity) {
+        return finalize({
+          reply: 'Which city would you like me to check the weather for?',
+          speak: ctx.voiceEnabled,
+        });
+      }
+      const wResult = await searchWeatherOnline(targetCity, weatherCheck.tomorrow);
+      if (wResult) {
+        this.memory.activeCity = wResult.city ?? targetCity;
+        this.memory.activeSubject = wResult.subject;
+        this.memory.activeParagraphs = [];
+        this.memory.nextParagraphIndex = 0;
+        this.memory.activeSourceUrl = wResult.sourceUrl;
+        this.memory.activeSourceName = wResult.sourceName;
+        this.memory.topic = 'web-topic';
+        this.memory.offer = 'none';
+        return finalize({
+          reply: wResult.answer,
+          speak: ctx.voiceEnabled,
+          sourceUrl: wResult.sourceUrl,
+          sourceLabel: wResult.sourceName,
+        });
+      }
+      return finalize({
+        reply: `I could not find live weather for "${targetCity}". Try naming a nearby city.`,
         speak: ctx.voiceEnabled,
-      };
+      });
     }
 
-    // Warm empathetic continuation for natural everyday chatting
-    if (
-      this.memory.topic === 'lonely' ||
-      this.memory.topic === 'day' ||
-      this.memory.topic === 'memory' ||
-      this.memory.topic === 'comfort-checkin'
-    ) {
-      const warmFollowUps = [
-        `That sounds really meaningful${dearName}. Tell me a little more — what part of it do you remember most?`,
-        `Thank you for sharing that with me${dearName}. It is nice to take a calm moment and talk things through. Would you like to keep chatting, or hear a cozy short story?`,
-        `I am glad you told me that${dearName}. How did that make you feel? I am right here listening.`,
-      ];
-      return {
-        reply: pickVariant(warmFollowUps, this.memory.variantCounter),
-        speak: ctx.voiceEnabled,
-      };
+    // Dictionary lookup ("define ...", "what does ... mean?")
+    const defWord = extractDefinitionWord(text);
+    if (defWord && ctx.webSearchEnabled) {
+      const defResult = await searchDictionaryOnline(defWord);
+      if (defResult) {
+        this.memory.activeSubject = defResult.subject;
+        this.memory.activeParagraphs = [];
+        this.memory.nextParagraphIndex = 0;
+        this.memory.activeSourceUrl = defResult.sourceUrl;
+        this.memory.activeSourceName = defResult.sourceName;
+        this.memory.topic = 'web-topic';
+        this.memory.offer = 'none';
+        return finalize({
+          reply: defResult.answer,
+          speak: ctx.voiceEnabled,
+          sourceUrl: defResult.sourceUrl,
+          sourceLabel: defResult.sourceName,
+        });
+      }
     }
 
-    // Default warm companion reply
-    return {
-      reply: `I hear you${dearName}. I am right here keeping watch locally — tell me more about your day, ask for a warm story or calm breathing exercise, or ask me to check the room anytime.`,
+    // Check active article paragraphs first for pronoun follow-ups ("when was she born?")
+    if (refersToActiveSubject && this.memory.activeParagraphs.length > 0) {
+      const localMatch = findBestMatchingSentence(this.memory.activeParagraphs, text);
+      if (localMatch) {
+        this.memory.offer =
+          this.memory.nextParagraphIndex < this.memory.activeParagraphs.length
+            ? 'more-info'
+            : 'none';
+        return finalize({
+          reply: localMatch,
+          speak: ctx.voiceEnabled,
+          sourceUrl: this.memory.activeSourceUrl,
+          sourceLabel: this.memory.activeSourceName,
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. LIVE ONLINE KNOWLEDGE SEARCH (WIKIPEDIA VIA BROWSER CORS, NO BACKEND)
+    // ------------------------------------------------------------------------
+    const isPersonalStatement =
+      /^(i |i'm |i am |my |we |today i )/i.test(lower) &&
+      !text.endsWith('?') &&
+      !/\b(want to know|wonder|wondering|search|look up|tell me about)\b/i.test(lower);
+
+    if (ctx.webSearchEnabled && !isPersonalStatement && looksLikeSearchableQuestion(text)) {
+      const queryToRun =
+        refersToActiveSubject && this.memory.activeSubject
+          ? `${this.memory.activeSubject} ${text}`
+          : text;
+
+      const wikiResult = await searchWikipediaOnline(queryToRun, text);
+      if (wikiResult) {
+        this.memory.activeSubject = wikiResult.subject;
+        this.memory.activeParagraphs = wikiResult.paragraphs ?? [];
+        this.memory.nextParagraphIndex = 1;
+        this.memory.activeSourceUrl = wikiResult.sourceUrl;
+        this.memory.activeSourceName = wikiResult.sourceName;
+        this.memory.topic = 'web-topic';
+        this.memory.offer =
+          this.memory.activeParagraphs.length > 1 ? 'more-info' : 'none';
+
+        return finalize({
+          reply: wikiResult.answer,
+          speak: ctx.voiceEnabled,
+          sourceUrl: wikiResult.sourceUrl,
+          sourceLabel: `${wikiResult.sourceName} · ${wikiResult.subject}`,
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. NATURAL PERSONAL CONVERSATION MEMORY (NO GENERIC "HOW CAN I HELP?")
+    // ------------------------------------------------------------------------
+    const likeMatch = text.match(/\b(?:i like|i love|i enjoy|my favorite .*? is)\s+([^.!?]{2,50})/i);
+    if (likeMatch) {
+      const thing = likeMatch[1].trim();
+      this.memory.userNotes.push(thing);
+      this.memory.activeSubject = thing;
+      return finalize({
+        reply: `It is nice that you enjoy ${thing}${dearName}. What do you like most about it?`,
+        speak: ctx.voiceEnabled,
+      });
+    }
+
+    if (isPersonalStatement) {
+      this.memory.userNotes.push(text.slice(0, 80));
+      const shortReflect = text.replace(/^i(?:'m| am)\s+/i, '').replace(/[.!?]+$/, '');
+      if (/^i(?:'m| am)\s+/i.test(lower) && shortReflect.length < 48) {
+        return finalize({
+          reply: `Got it — you are ${shortReflect}. Tell me more if you feel like sharing.`,
+          speak: ctx.voiceEnabled,
+        });
+      }
+      return finalize({
+        reply: `Thanks for sharing that${dearName}. Tell me a bit more about it.`,
+        speak: ctx.voiceEnabled,
+      });
+    }
+
+    if (!ctx.webSearchEnabled) {
+      return finalize({
+        reply: 'Web search is currently off, so I could not look that up. Turn Web Search on in the chat settings or Care Setup to answer online questions.',
+        speak: ctx.voiceEnabled,
+      });
+    }
+
+    return finalize({
+      reply: `I searched online for "${text}" but did not find a clear match. Try rephrasing with a specific topic, place, or name.`,
       speak: ctx.voiceEnabled,
-    };
+    });
   }
 
   public handleVisualEvent(
@@ -514,20 +883,18 @@ export class LocalObserverBrain {
       alertActive: boolean;
     }
   ): { observationText: string; response?: BrainResponse } {
-    const now = Date.now();
-    const cooldown = PROACTIVE_COOLDOWN_MS[ctx.proactivity];
     const elderName = ctx.caregiver.elderName.trim() || this.memory.userName;
     const dearName = elderName ? `, ${elderName}` : '';
 
     this.memory.variantCounter++;
 
-    // 1. FALL DETECTION — ALWAYS HIGHEST PRIORITY REGARDLESS OF MODE OR COOLDOWN
+    // 1. FALL DETECTION — ALWAYS ACTIVE
     if (event.type === 'fall-detected') {
       const reason = event.fallReason ?? 'Possible fall detected on camera';
       return {
         observationText: `Safety alert trigger: ${reason}.`,
         response: {
-          reply: `Are you okay${dearName}? I noticed a sudden drop. Say "I am okay" or press the green button if you are alright. If you need help, say "help" now.`,
+          reply: `Are you okay${dearName}? Say "I am okay" to cancel, or "help" if you need assistance.`,
           speak: true,
           action: {
             type: 'trigger-fall-check',
@@ -537,131 +904,24 @@ export class LocalObserverBrain {
       };
     }
 
-    // Do not interrupt an active fall check-in with casual chatter
     if (ctx.alertActive) {
-      return { observationText: 'Monitoring room during active safety check-in.' };
+      return { observationText: '' };
     }
 
-    // 2. COMFORT CHECK-IN AFTER QUIET ALONE TIME
-    if (event.type === 'comfort-checkin-due') {
-      const mins = event.quietMinutes ?? 2;
-      const obs = `Quiet period reached (${mins} min without conversation).`;
-      if (ctx.mode === 'safety') {
-        return { observationText: `${obs} (Silent in Safety Watch mode)` };
-      }
-      this.memory.lastProactiveAt = now;
+    // 2. CONFIGURED STAND-UP / STILLNESS REMINDER
+    if (event.type === 'standup-reminder-due') {
+      const mins = event.stillMinutes ?? ctx.caregiver.standUpReminderMinutes ?? 20;
       return {
-        observationText: `${obs} Offering comfortable check-in.`,
+        observationText: `Seated still for ${mins} min.`,
         response: {
-          reply: this.createComfortCheckIn(elderName ?? undefined),
+          reply: this.createStandUpReminder(mins, elderName ?? undefined),
           speak: ctx.voiceEnabled,
         },
       };
     }
 
-    const canSpeakCasually =
-      ctx.mode !== 'safety' && now - this.memory.lastProactiveAt >= cooldown;
-
-    // 3. LOW LIGHTING SAFETY WARNING (even in Safety Watch mode!)
-    if (event.type === 'lighting-shift' && event.lighting === 'Dark') {
-      const obs = 'Room lighting dropped to dark level — higher trip/fall risk.';
-      if (now - this.memory.lastProactiveAt < 15000) return { observationText: obs };
-      this.memory.lastProactiveAt = now;
-      return {
-        observationText: obs,
-        response: {
-          reply: `It has gotten quite dark in the room${dearName}. Please turn on a lamp before walking around so you can see clearly.`,
-          speak: ctx.voiceEnabled,
-        },
-      };
-    }
-
-    // 4. WAVE GESTURE — FRIENDLY GREETING
-    if (event.type === 'gesture' && event.gesture === 'wave') {
-      this.memory.waveCount++;
-      const obs = 'Waving gesture detected on camera.';
-      if (!canSpeakCasually) return { observationText: obs };
-      this.memory.lastProactiveAt = now;
-      this.memory.topic = 'day';
-      return {
-        observationText: obs,
-        response: {
-          reply: `Hello${dearName}! I saw you wave. How are you feeling right now? We can have a nice chat whenever you like.`,
-          speak: ctx.voiceEnabled,
-        },
-      };
-    }
-
-    if (event.type === 'gesture' && event.gesture === 'lens-covered') {
-      return { observationText: 'Camera view became dark or covered.' };
-    }
-
-    if (event.type === 'gesture' && event.gesture === 'lens-uncovered') {
-      return { observationText: 'Camera view restored.' };
-    }
-
-    // 5. PRESENCE TRANSITIONS
-    if (event.type === 'presence-shift') {
-      if (event.gesture === 'left-frame') {
-        return { observationText: 'Person stepped out of camera view.' };
-      }
-      if (event.gesture === 'returned') {
-        const dur = event.awayDurationSec ?? 0;
-        const obs = `Returned to camera view after ${formatDuration(dur)}.`;
-        if (!canSpeakCasually) return { observationText: obs };
-        this.memory.lastProactiveAt = now;
-        this.memory.topic = 'comfort-checkin';
-        return {
-          observationText: obs,
-          response: {
-            reply: `Welcome back${dearName}! Good to see you safely in the room again. How are you feeling?`,
-            speak: ctx.voiceEnabled,
-          },
-        };
-      }
-    }
-
-    // 6. HELPFUL EVERYDAY OBJECT OBSERVATIONS (Hydration / Reading / Companion Pets)
-    if (event.type === 'object-entered' && event.objectLabel) {
-      const label = event.objectLabel;
-      const obs = `Detected ${articleFor(label)} in view (${Math.round((event.objectScore ?? 0.6) * 100)}%).`;
-      if (!canSpeakCasually) return { observationText: obs };
-
-      if (label === 'cup' || label === 'bottle') {
-        this.memory.lastProactiveAt = now;
-        return {
-          observationText: obs,
-          response: {
-            reply: `Nice to see a ${label} nearby${dearName} — staying hydrated with tea or water is wonderful.`,
-            speak: ctx.voiceEnabled,
-          },
-        };
-      }
-      if (label === 'book') {
-        this.memory.lastProactiveAt = now;
-        this.memory.topic = 'memory';
-        return {
-          observationText: obs,
-          response: {
-            reply: `It looks like you have a book with you${dearName}. Are you reading something enjoyable today?`,
-            speak: ctx.voiceEnabled,
-          },
-        };
-      }
-      if (label === 'cat' || label === 'dog') {
-        this.memory.lastProactiveAt = now;
-        return {
-          observationText: obs,
-          response: {
-            reply: `I spotted a ${label} keeping you company! Pets bring such warmth to a room.`,
-            speak: ctx.voiceEnabled,
-          },
-        };
-      }
-      return { observationText: obs };
-    }
-
-    return { observationText: 'Room status updated.' };
+    // Stay silent unless asked
+    return { observationText: '' };
   }
 
   public handleAcousticEvent(
@@ -679,10 +939,9 @@ export class LocalObserverBrain {
     const dearName = elderName ? `, ${elderName}` : '';
 
     if (ctx.alertActive) {
-      return { observationText: `Sound event during active alert (${event.type}).` };
+      return { observationText: '' };
     }
 
-    // Heavy low-frequency impact/thud — always check in gently!
     if (event.type === 'thud') {
       const isLowOrAway =
         !ctx.vision ||
@@ -692,9 +951,9 @@ export class LocalObserverBrain {
 
       if (isLowOrAway) {
         return {
-          observationText: `Heavy impact thud detected (${event.intensity}%) with low/absent posture.`,
+          observationText: `Heavy impact sound detected (${event.intensity}%) with low/absent posture.`,
           response: {
-            reply: `I heard a heavy thud${dearName} — are you okay? Please say "I am okay" or press the green button so I know you are safe.`,
+            reply: `I heard a heavy thud${dearName} — are you okay? Say "I am okay" to cancel.`,
             speak: true,
             action: {
               type: 'trigger-fall-check',
@@ -703,30 +962,8 @@ export class LocalObserverBrain {
           },
         };
       }
-
-      return {
-        observationText: `Heavy thud heard (${event.intensity}%), subject appears upright.`,
-        response: {
-          reply: `I heard a loud thump just now${dearName}. Did something drop, or are you alright?`,
-          speak: ctx.voiceEnabled,
-        },
-      };
     }
 
-    if (event.type === 'clap') {
-      const obs = `Clap detected (${event.intensity}%).`;
-      if (ctx.mode === 'safety') return { observationText: obs };
-      return {
-        observationText: obs,
-        response: {
-          reply: `I heard your clap${dearName}! I am right here — what can I do for you?`,
-          speak: ctx.voiceEnabled,
-        },
-      };
-    }
-
-    return {
-      observationText: `Sudden loud ambient sound detected (${event.intensity}%).`,
-    };
+    return { observationText: '' };
   }
 }

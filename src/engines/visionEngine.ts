@@ -152,9 +152,15 @@ export class LocalVisionEngine {
   private prevLighting: LightingCondition = 'Balanced';
   private darkSince = 0;
 
-  // Fall detection & custom trained classifier
+  // Fall detection, still/sedentary watch & custom trained classifier
   private fallSensitivity: FallSensitivity = 'balanced';
   private checkInIntervalSec = 300;
+  private standUpReminderEnabled = true;
+  private standUpThresholdSec = 20 * 60;
+  private sedentaryStartedAt = 0;
+  private sedentaryAnchor: { x: number; y: number; topY: number } | null = null;
+  private activeRelocateSince = 0;
+  private lastStandUpReminderAt = 0;
   private dropCandidateAt = 0;
   private dropReason = '';
   private recentThudAt = 0;
@@ -217,6 +223,26 @@ export class LocalVisionEngine {
     this.checkInIntervalSec = Math.max(30, Math.round(minutes * 60));
   }
 
+  public setStandUpReminder(enabled: boolean, minutes: number): void {
+    this.standUpReminderEnabled = enabled;
+    const clampedMins = Math.max(1, Math.min(180, Math.round(minutes)));
+    this.standUpThresholdSec = clampedMins * 60;
+  }
+
+  public resetSedentaryTimer(snoozeSeconds?: number): void {
+    const now = Date.now();
+    this.sedentaryAnchor = null;
+    this.activeRelocateSince = 0;
+    if (typeof snoozeSeconds === 'number' && snoozeSeconds > 0) {
+      // Shift start time so reminder re-fires after snoozeSeconds while preserving elapsed feel
+      this.sedentaryStartedAt = now - Math.max(0, (this.standUpThresholdSec - snoozeSeconds) * 1000);
+      this.lastStandUpReminderAt = now - Math.max(0, (this.standUpThresholdSec - snoozeSeconds) * 1000);
+    } else {
+      this.sedentaryStartedAt = now;
+      this.lastStandUpReminderAt = 0;
+    }
+  }
+
   public recordVoiceOrChatInteraction(): void {
     this.lastInteractionAt = Date.now();
   }
@@ -271,6 +297,10 @@ export class LocalVisionEngine {
     this.customDownSmooth = 0;
     this.customDownSince = 0;
     this.stillStartedAt = Date.now();
+    this.sedentaryStartedAt = 0;
+    this.sedentaryAnchor = null;
+    this.activeRelocateSince = 0;
+    this.lastStandUpReminderAt = 0;
     this.lastInteractionAt = Date.now();
     this.awayStartedAt = 0;
   }
@@ -841,6 +871,81 @@ export class LocalVisionEngine {
     const awaySeconds =
       this.awayStartedAt > 0 ? Math.floor((wallNow - this.awayStartedAt) / 1000) : 0;
 
+    // ------------------------------------------------------------------------
+    // STILL / SEDENTARY SITTING DETECTION (tolerates minor hand/head movement)
+    // ------------------------------------------------------------------------
+    if (isCoveredNow || nextPresence === 'away') {
+      if (awaySeconds >= 4) {
+        // Left the room/seat -> reset sedentary timer cleanly
+        this.sedentaryStartedAt = 0;
+        this.sedentaryAnchor = null;
+        this.activeRelocateSince = 0;
+      }
+    } else if (posture !== 'possible-fall') {
+      if (this.sedentaryStartedAt === 0) {
+        this.sedentaryStartedAt = wallNow;
+        this.sedentaryAnchor = hasBox ? { x: boxCenterX, y: boxCenterY, topY: boxTopY } : null;
+        this.activeRelocateSince = 0;
+      } else {
+        let movingOrStanding = motionPercent >= 22;
+        if (hasBox && this.sedentaryAnchor) {
+          const dist = Math.hypot(
+            boxCenterX - this.sedentaryAnchor.x,
+            boxCenterY - this.sedentaryAnchor.y
+          );
+          const stoodUpRise = this.sedentaryAnchor.topY - boxTopY >= 0.12 && posture === 'upright';
+          if (dist >= 0.18 || stoodUpRise) {
+            movingOrStanding = true;
+          } else {
+            // Gently adapt anchor to slow posture drift while seated
+            this.sedentaryAnchor = {
+              x: this.sedentaryAnchor.x * 0.985 + boxCenterX * 0.015,
+              y: this.sedentaryAnchor.y * 0.985 + boxCenterY * 0.015,
+              topY: this.sedentaryAnchor.topY * 0.985 + boxTopY * 0.015,
+            };
+          }
+        } else if (hasBox && !this.sedentaryAnchor) {
+          this.sedentaryAnchor = { x: boxCenterX, y: boxCenterY, topY: boxTopY };
+        }
+
+        if (movingOrStanding) {
+          if (this.activeRelocateSince === 0) this.activeRelocateSince = wallNow;
+          if (wallNow - this.activeRelocateSince >= 2000) {
+            // Sustained stand-up or active walking/stretching -> reset timer
+            this.sedentaryStartedAt = wallNow;
+            this.sedentaryAnchor = hasBox ? { x: boxCenterX, y: boxCenterY, topY: boxTopY } : null;
+            this.activeRelocateSince = 0;
+            this.lastStandUpReminderAt = 0;
+          }
+        } else {
+          this.activeRelocateSince = 0;
+        }
+      }
+    }
+
+    const sedentarySeconds =
+      nextPresence !== 'away' && !isCoveredNow && this.sedentaryStartedAt > 0
+        ? Math.floor((wallNow - this.sedentaryStartedAt) / 1000)
+        : 0;
+
+    if (
+      this.standUpReminderEnabled &&
+      nextPresence !== 'away' &&
+      !isCoveredNow &&
+      posture !== 'possible-fall' &&
+      sedentarySeconds >= this.standUpThresholdSec
+    ) {
+      const repeatCooldownMs = Math.max(300_000, this.standUpThresholdSec * 1000);
+      if (this.lastStandUpReminderAt === 0 || wallNow - this.lastStandUpReminderAt >= repeatCooldownMs) {
+        this.lastStandUpReminderAt = wallNow;
+        events.push({
+          type: 'standup-reminder-due',
+          stillMinutes: Math.max(1, Math.round(sedentarySeconds / 60)),
+          timestamp: wallNow,
+        });
+      }
+    }
+
     if (nextPresence === 'away') {
       this.lastInteractionAt = wallNow;
     }
@@ -890,6 +995,7 @@ export class LocalVisionEngine {
         objects: this.currentObjects,
         lensCovered: isCoveredNow,
         stillSeconds,
+        sedentarySeconds,
         awaySeconds,
         quietAloneSeconds,
         fallRiskScore,

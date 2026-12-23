@@ -31,6 +31,7 @@ import type {
   ObserverMode,
   SafetyAlertState,
   SnapshotItem,
+  StandUpReminderState,
   TrainingEpochMetric,
   VisionSnapshot,
   VoiceSettings,
@@ -64,6 +65,9 @@ const DEFAULT_CARE: CaregiverConfig = {
   caregiverPhone: '',
   careNotes: '',
   checkInMinutes: 5,
+  standUpReminderEnabled: true,
+  standUpReminderMinutes: 20,
+  webSearchEnabled: true,
   fallSensitivity: 'balanced',
   countdownDuration: 30,
 };
@@ -89,6 +93,12 @@ const DEFAULT_BREATHING: BreathingState = {
   phaseSecondsLeft: 4,
   cycle: 1,
   totalCycles: 3,
+};
+
+const DEFAULT_STANDUP: StandUpReminderState = {
+  active: false,
+  stillMinutes: 20,
+  triggeredAt: 0,
 };
 
 function loadSavedVoice(): VoiceSettings {
@@ -162,21 +172,16 @@ export default function App() {
   const [careConfig, setCareConfig] = useState<CaregiverConfig>(loadSavedCare);
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
 
-  // Safety check-in & guided breathing state
+  // Safety check-in, stand-up reminder & guided breathing state
   const [safetyAlert, setSafetyAlert] = useState<SafetyAlertState>(DEFAULT_ALERT);
   const [breathing, setBreathing] = useState<BreathingState>(DEFAULT_BREATHING);
+  const [standUpReminder, setStandUpReminder] = useState<StandUpReminderState>(DEFAULT_STANDUP);
 
   // Conversation, captions, timer, captures
   const [interimTranscript, setInterimTranscript] = useState('');
   const [latestReply, setLatestReply] = useState('');
-  const [feed, setFeed] = useState<FeedEntry[]>([
-    {
-      id: 'welcome-entry',
-      role: 'assistant',
-      text: 'Welcome. I watch quietly for falls, low lighting, or calls for help, and stay ready for comfortable chat. Whenever a fall check-in triggers, the posture sequence is automatically saved to Fine-Tune so you can mark false positives and refine detection locally.',
-      timestamp: Date.now(),
-    },
-  ]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [feed, setFeed] = useState<FeedEntry[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
   const [timer, setTimer] = useState<FocusTimerState>(DEFAULT_TIMER);
 
@@ -200,6 +205,7 @@ export default function App() {
     vision,
     timer,
     safetyAlert,
+    standUpReminder,
     useFineTunedModel,
   });
   stateRef.current = {
@@ -212,6 +218,7 @@ export default function App() {
     vision,
     timer,
     safetyAlert,
+    standUpReminder,
     useFineTunedModel,
   };
 
@@ -240,6 +247,10 @@ export default function App() {
     }
     visionEngineRef.current?.setFallSensitivity(careConfig.fallSensitivity);
     visionEngineRef.current?.setCheckInIntervalMinutes(careConfig.checkInMinutes);
+    visionEngineRef.current?.setStandUpReminder(
+      careConfig.standUpReminderEnabled,
+      careConfig.standUpReminderMinutes
+    );
     visionEngineRef.current?.setCustomModelUrl(careConfig.customPersonModelUrl);
     brainRef.current?.setElderName(careConfig.elderName);
   }, [careConfig]);
@@ -428,34 +439,24 @@ export default function App() {
     audioEngineRef.current?.stopAlertBeacon();
     setSafetyAlert(DEFAULT_ALERT);
     visionEngineRef.current?.recordVoiceOrChatInteraction();
-    const elder = stateRef.current.careConfig.elderName.trim();
-    const msg = `Glad to hear you are safe${elder ? `, ${elder}` : ''}. The safety alert has been cleared.`;
-    setLatestReply(msg);
-    appendFeed({ role: 'system', text: 'Safety check-in cleared — marked safe.' });
-    if (stateRef.current.voiceSettings.enabled) {
-      speakText(msg);
-    }
-  }, [appendFeed, speakText]);
+    setLatestReply('');
+    appendFeed({ role: 'system', text: 'Alert cleared.' });
+  }, [appendFeed]);
 
   const markAlertFalsePositive = useCallback(async () => {
     const eventId = stateRef.current.safetyAlert.eventId;
     audioEngineRef.current?.stopAlertBeacon();
     setSafetyAlert(DEFAULT_ALERT);
     visionEngineRef.current?.recordVoiceOrChatInteraction();
+    setLatestReply('');
 
     if (eventId) {
       await handleLabelEvent(eventId, 'false_positive');
-      const msg =
-        'Alert canceled and marked as a False Positive. Open the Fine-Tune tab anytime to update your local model.';
-      setLatestReply(msg);
-      appendFeed({ role: 'system', text: msg });
-      if (stateRef.current.voiceSettings.enabled) {
-        speakText('Alert canceled and labeled as a false positive for fine tuning.');
-      }
+      appendFeed({ role: 'system', text: 'Marked as False Positive for fine-tuning.' });
     } else {
       confirmSafe();
     }
-  }, [appendFeed, confirmSafe, handleLabelEvent, speakText]);
+  }, [appendFeed, confirmSafe, handleLabelEvent]);
 
   const startGuidedBreathing = useCallback(() => {
     setBreathing({
@@ -522,6 +523,10 @@ export default function App() {
         case 'stop-breathing':
           setBreathing(DEFAULT_BREATHING);
           break;
+        case 'dismiss-standup':
+          setStandUpReminder(DEFAULT_STANDUP);
+          visionEngineRef.current?.resetSedentaryTimer();
+          break;
       }
     },
     [
@@ -542,28 +547,51 @@ export default function App() {
       appendFeed({ role: 'user', text: cleaned, source });
 
       const st = stateRef.current;
-      const result = brainRef.current.handleUserMessage(cleaned, {
-        vision: st.vision,
-        cameraActive: st.cameraActive,
-        mode: st.mode,
-        voiceEnabled: st.voiceSettings.enabled,
-        alertStage: st.safetyAlert.stage,
-        caregiver: st.careConfig,
-        timerActive: st.timer.active,
-        timerRemaining: st.timer.remainingSeconds,
-      });
+      const brain = brainRef.current;
+      const searchTimer = window.setTimeout(() => setIsSearching(true), 120);
 
-      const actionSpeaks =
-        result.action?.type === 'escalate-help' || result.action?.type === 'trigger-fall-check';
+      void brain
+        .handleUserMessageAsync(cleaned, {
+          vision: st.vision,
+          cameraActive: st.cameraActive,
+          mode: st.mode,
+          voiceEnabled: st.voiceSettings.enabled,
+          webSearchEnabled: st.careConfig.webSearchEnabled,
+          alertStage: st.safetyAlert.stage,
+          caregiver: st.careConfig,
+          timerActive: st.timer.active,
+          timerRemaining: st.timer.remainingSeconds,
+        })
+        .then((result) => {
+          window.clearTimeout(searchTimer);
+          setIsSearching(false);
 
-      executeAction(result.action);
-      if (!actionSpeaks) {
-        setLatestReply(result.reply);
-        appendFeed({ role: 'assistant', text: result.reply, source });
-        if (result.speak && (st.voiceSettings.enabled || result.action?.type === 'confirm-safe')) {
-          speakText(result.reply);
-        }
-      }
+          const actionSpeaks =
+            result.action?.type === 'escalate-help' ||
+            result.action?.type === 'trigger-fall-check';
+
+          executeAction(result.action);
+          if (!actionSpeaks) {
+            setLatestReply(result.reply);
+            appendFeed({
+              role: 'assistant',
+              text: result.reply,
+              source: result.sourceUrl ? 'web' : source,
+              sourceUrl: result.sourceUrl,
+              sourceLabel: result.sourceLabel,
+            });
+            if (
+              result.speak &&
+              (stateRef.current.voiceSettings.enabled || result.action?.type === 'confirm-safe')
+            ) {
+              speakText(result.reply);
+            }
+          }
+        })
+        .catch(() => {
+          window.clearTimeout(searchTimer);
+          setIsSearching(false);
+        });
     },
     [appendFeed, executeAction, speakText]
   );
@@ -579,6 +607,33 @@ export default function App() {
     }
   }, [appendFeed, speakText]);
 
+  const triggerManualStandUpReminder = useCallback(() => {
+    if (!brainRef.current) return;
+    const mins = stateRef.current.careConfig.standUpReminderMinutes || 20;
+    const line = brainRef.current.createStandUpReminder(
+      mins,
+      stateRef.current.careConfig.elderName
+    );
+    setStandUpReminder({ active: true, stillMinutes: mins, triggeredAt: Date.now() });
+    setLatestReply(line);
+    appendFeed({ role: 'assistant', text: line, source: 'camera' });
+    if (stateRef.current.voiceSettings.enabled) {
+      speakText(line);
+    }
+  }, [appendFeed, speakText]);
+
+  const dismissStandUpReminder = useCallback(() => {
+    setStandUpReminder(DEFAULT_STANDUP);
+    visionEngineRef.current?.resetSedentaryTimer();
+    appendFeed({ role: 'system', text: 'Stand-up reminder dismissed — sitting timer reset.' });
+  }, [appendFeed]);
+
+  const snoozeStandUpReminder = useCallback(() => {
+    setStandUpReminder(DEFAULT_STANDUP);
+    visionEngineRef.current?.resetSedentaryTimer(5 * 60);
+    appendFeed({ role: 'system', text: 'Stand-up reminder snoozed for 5 minutes.' });
+  }, [appendFeed]);
+
   // Initialize local engines + reload IndexedDB captured events & fine-tuned TFJS model
   useEffect(() => {
     const brain = new LocalObserverBrain();
@@ -593,6 +648,10 @@ export default function App() {
     });
     visionEngine.setFallSensitivity(stateRef.current.careConfig.fallSensitivity);
     visionEngine.setCheckInIntervalMinutes(stateRef.current.careConfig.checkInMinutes);
+    visionEngine.setStandUpReminder(
+      stateRef.current.careConfig.standUpReminderEnabled,
+      stateRef.current.careConfig.standUpReminderMinutes
+    );
     visionEngine.setCustomModelUrl(stateRef.current.careConfig.customPersonModelUrl);
     visionEngineRef.current = visionEngine;
 
@@ -760,12 +819,12 @@ export default function App() {
             vision: st.vision,
             alertActive,
           });
-          appendFeed({
-            role: 'observation',
-            text: reaction.observationText,
-            source: 'audio',
-          });
           if (reaction.response) {
+            appendFeed({
+              role: 'observation',
+              text: reaction.observationText,
+              source: 'audio',
+            });
             if (reaction.response.action?.type === 'trigger-fall-check') {
               triggerFallCheckIn(
                 reaction.response.action.reason ?? 'Heavy impact sound detected',
@@ -797,7 +856,23 @@ export default function App() {
         if (res) {
           setVision(res.snapshot);
 
+          // Auto-clear stand-up banner if the elder stood up / walked away and timer reset
+          if (
+            st.standUpReminder.active &&
+            Date.now() - st.standUpReminder.triggeredAt > 4000 &&
+            res.snapshot.sedentarySeconds < 5
+          ) {
+            setStandUpReminder(DEFAULT_STANDUP);
+          }
+
           for (const ev of res.events) {
+            if (ev.type === 'standup-reminder-due') {
+              setStandUpReminder({
+                active: true,
+                stillMinutes: ev.stillMinutes ?? st.careConfig.standUpReminderMinutes,
+                triggeredAt: Date.now(),
+              });
+            }
             const reaction = brainRef.current.handleVisualEvent(ev, {
               mode: st.mode,
               proactivity: st.voiceSettings.proactivity,
@@ -805,12 +880,12 @@ export default function App() {
               caregiver: st.careConfig,
               alertActive,
             });
-            appendFeed({
-              role: 'observation',
-              text: reaction.observationText,
-              source: 'camera',
-            });
             if (reaction.response) {
+              appendFeed({
+                role: 'observation',
+                text: reaction.observationText,
+                source: 'camera',
+              });
               if (reaction.response.action?.type === 'trigger-fall-check') {
                 triggerFallCheckIn(
                   reaction.response.action.reason ?? 'Sudden drop detected on camera',
@@ -955,22 +1030,12 @@ export default function App() {
         audioEngineRef.current?.startListening();
         setMicActive(true);
       }
-
-      const elder = stateRef.current.careConfig.elderName.trim();
-      const greeting = `I am watching over the room and listening locally${
-        elder ? `, ${elder}` : ''
-      }. Say "help" anytime if you need assistance, or just talk whenever you would like some comfortable chat.`;
-      setLatestReply(greeting);
-      appendFeed({ role: 'assistant', text: greeting });
-      if (stateRef.current.voiceSettings.enabled && stateRef.current.mode !== 'safety') {
-        speakText(greeting);
-      }
     } catch {
       setPermissionError(
         'Camera or microphone permission was blocked. Allow access or click Start Voice Only.'
       );
     }
-  }, [appendFeed, attachCameraStream, speakText]);
+  }, [attachCameraStream]);
 
   const stopAllSession = useCallback(() => {
     stopCamera();
@@ -979,6 +1044,7 @@ export default function App() {
     audioEngineRef.current?.cancelSpeech();
     setSafetyAlert(DEFAULT_ALERT);
     setBreathing(DEFAULT_BREATHING);
+    setStandUpReminder(DEFAULT_STANDUP);
     setIsSpeaking(false);
     appendFeed({ role: 'system', text: 'Local care watch session stopped.' });
   }, [stopCamera, stopMic, appendFeed]);
@@ -1344,6 +1410,7 @@ export default function App() {
           alert={safetyAlert}
           caregiver={careConfig}
           breathing={breathing}
+          standUpReminder={standUpReminder}
           onConfirmSafe={confirmSafe}
           onMarkFalsePositive={() => void markAlertFalsePositive()}
           onEscalateNow={() =>
@@ -1351,6 +1418,8 @@ export default function App() {
           }
           onToggleAlarmMute={handleToggleAlarmMute}
           onStopBreathing={() => setBreathing(DEFAULT_BREATHING)}
+          onDismissStandUp={dismissStandUpReminder}
+          onSnoozeStandUp={snoozeStandUpReminder}
         />
 
         {activeTab === 'monitor' && (
@@ -1373,6 +1442,8 @@ export default function App() {
                 showMotionGrid={showMotionGrid}
                 mode={mode}
                 fallSensitivity={careConfig.fallSensitivity}
+                standUpReminderEnabled={careConfig.standUpReminderEnabled}
+                standUpReminderMinutes={careConfig.standUpReminderMinutes}
                 alertStage={safetyAlert.stage}
                 customModelActive={fineTunedActive}
                 interimTranscript={interimTranscript}
@@ -1434,10 +1505,18 @@ export default function App() {
                 entries={feed}
                 interimTranscript={interimTranscript}
                 isSpeaking={isSpeaking}
+                isSearching={isSearching}
+                webSearchEnabled={careConfig.webSearchEnabled}
                 voiceSettings={voiceSettings}
                 availableVoices={availableVoices}
                 onSendMessage={(text) => processUserInput(text, 'text')}
                 onTriggerComfortChat={triggerManualComfortChat}
+                onToggleWebSearch={() =>
+                  setCareConfig((prev) => ({
+                    ...prev,
+                    webSearchEnabled: !prev.webSearchEnabled,
+                  }))
+                }
                 onReplaySpeech={speakText}
                 onStopSpeech={() => {
                   audioEngineRef.current?.cancelSpeech();
@@ -1509,6 +1588,10 @@ export default function App() {
                 detectorScore: 86,
                 detectorSource: fineTunedActive ? 'fine-tuned' : 'base',
               });
+            }}
+            onTestStandUpReminder={() => {
+              setActiveTab('monitor');
+              triggerManualStandUpReminder();
             }}
             onTestComfortCheckIn={() => {
               setActiveTab('monitor');

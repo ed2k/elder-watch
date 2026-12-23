@@ -1,6 +1,8 @@
 import React from 'react';
 import {
   CheckCircle2,
+  Clock,
+  Footprints,
   PhoneCall,
   ShieldAlert,
   ShieldCheck,
@@ -12,32 +14,39 @@ import type {
   BreathingState,
   CaregiverConfig,
   SafetyAlertState,
+  StandUpReminderState,
 } from '../types/observer';
 
 interface SafetyBannerProps {
   alert: SafetyAlertState;
   caregiver: CaregiverConfig;
   breathing: BreathingState;
+  standUpReminder: StandUpReminderState;
   onConfirmSafe: () => void;
   onMarkFalsePositive: () => void;
   onEscalateNow: () => void;
   onToggleAlarmMute: () => void;
   onStopBreathing: () => void;
+  onDismissStandUp: () => void;
+  onSnoozeStandUp: () => void;
 }
 
 export const SafetyBanner: React.FC<SafetyBannerProps> = ({
   alert,
   caregiver,
   breathing,
+  standUpReminder,
   onConfirmSafe,
   onMarkFalsePositive,
   onEscalateNow,
   onToggleAlarmMute,
   onStopBreathing,
+  onDismissStandUp,
+  onSnoozeStandUp,
 }) => {
   const showAlert = alert.stage !== 'none';
 
-  if (!showAlert && !breathing.active) return null;
+  if (!showAlert && !breathing.active && !standUpReminder.active) return null;
 
   const phaseText =
     breathing.phase === 'inhale'
@@ -245,6 +254,54 @@ export const SafetyBanner: React.FC<SafetyBannerProps> = ({
           >
             End Exercise
           </button>
+        </div>
+      )}
+
+      {standUpReminder.active && alert.stage === 'none' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-[#0D1A18] border border-emerald-500/45 rounded-lg px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-md bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-300 shrink-0 mt-0.5">
+              <Footprints className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-emerald-200">
+                <span>Gentle Stand-Up Reminder</span>
+                <span aria-hidden="true" className="text-emerald-500/50">
+                  ·
+                </span>
+                <span className="font-mono tabular-nums text-emerald-300">
+                  Seated {standUpReminder.stillMinutes} min
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-300 leading-relaxed">
+                Whenever you feel steady, take a slow moment to stand up, stretch your legs, or sip
+                some water. Timer resets automatically once you move around.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onSnoozeStandUp}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#253B36] bg-[#0B0E14] hover:bg-[#142622] text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>Remind in 5 min</span>
+            </button>
+            <button
+              type="button"
+              onClick={onDismissStandUp}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>I Stood Up · Reset</span>
+            </button>
+          </div>
         </div>
       )}
     </div>
